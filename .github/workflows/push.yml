@@ -34,6 +34,7 @@ jobs:
           QQ_APPID: ${{ secrets.QQ_APPID }}
           QQ_SECRET: ${{ secrets.QQ_SECRET }}
           QQ_GROUP_OPENID: ${{ secrets.QQ_GROUP_OPENID }}
+          QQ_C2C_OPENID: ${{ secrets.QQ_C2C_OPENID }}
         run: python main.py
 
       - name: Commit state

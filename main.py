@@ -40,6 +40,10 @@ SEND_IMAGE = os.environ.get("QQ_SEND_IMAGE", "1").lower() not in ("0", "false", 
 GROUP_OPENIDS = [
     g.strip() for g in os.environ.get("QQ_GROUP_OPENID", "").split(",") if g.strip()
 ]
+# 私聊目标：QQ_C2C_OPENID 用逗号分隔。群和私聊可以同时配，也可以只配其中一种。
+C2C_OPENIDS = [
+    u.strip() for u in os.environ.get("QQ_C2C_OPENID", "").split(",") if u.strip()
+]
 
 MODE = os.environ.get("QQ_PUSH_MODE", "markdown").lower()
 
@@ -337,30 +341,46 @@ def run_once(dry_run: bool = False, init: bool = False, pages: int = 2) -> int:
             else:
                 payload = render(item)
 
-            targets = GROUP_OPENIDS or bot.group_openids
-            ok_groups: list[str] = []
-            fail_groups: list[str] = []
-            for gid in targets:
+            # 推送目标：群 + 私聊。任一为空就不发该类。
+            groups = GROUP_OPENIDS or bot.group_openids
+            users = C2C_OPENIDS or bot.user_openids
+            targets = [("group", g) for g in groups] + [("user", u) for u in users]
+            if not targets:
+                raise QQBotError(None, "没有配置任何推送目标（QQ_GROUP_OPENID / QQ_C2C_OPENID）")
+
+            ok_targets: list[str] = []
+            fail_targets: list[tuple[str, str]] = []
+            for kind, tid in targets:
+                label_name = "群" if kind == "group" else "私聊"
                 try:
                     if MODE in ("markdown", "both"):
-                        bot.send_group_news(payload, item.url, label=label,
-                                            group_openid=gid)
+                        if kind == "group":
+                            bot.send_group_news(payload, item.url, label=label,
+                                                group_openid=tid)
+                        else:
+                            bot.send_user_news(payload, item.url, label=label,
+                                               user_openid=tid)
                     else:
-                        bot.send_group_text(payload, group_openid=gid)
-                    ok_groups.append(gid)
+                        if kind == "group":
+                            bot.send_group_text(payload, group_openid=tid)
+                        else:
+                            bot.send_user_text(payload, user_openid=tid)
+                    ok_targets.append(f"{label_name}{tid[:8]}")
                 except QQBotError as e:
-                    fail_groups.append(gid)
-                    print(f"[fail] {item.key} -> 群 {gid[:10]}…: {e}", file=sys.stderr)
+                    fail_targets.append((kind, tid))
+                    print(f"[fail] {item.key} -> {label_name} {tid[:8]}…: {e}",
+                          file=sys.stderr)
 
-            if not ok_groups:
+            if not ok_targets:
                 # 一条都没发出去就不记 state，下一轮重试
-                raise QQBotError(None, f"全部 {len(targets)} 个群发送失败")
+                raise QQBotError(None, f"全部 {len(targets)} 个目标发送失败")
 
             sent += 1
-            print(f"[ok] {item.key} {item.title} -> {len(ok_groups)}/{len(targets)} 个群")
-            if fail_groups:
-                print(f"[warn] {item.key} 有 {len(fail_groups)} 个群失败，"
-                      f"这些群本轮收不到这条（修好后可从 state 删掉 {item.key} 重推）",
+            print(f"[ok] {item.key} {item.title} -> {len(ok_targets)}/{len(targets)} 个目标"
+                  f"（{', '.join(ok_targets)}）")
+            if fail_targets:
+                print(f"[warn] {item.key} 有 {len(fail_targets)} 个目标失败，"
+                      f"本轮收不到这条（修好后可从 state 删掉 {item.key} 重推）",
                       file=sys.stderr)
         except QQBotError as e:
             print(f"[fail] {item.id} {item.title} -> {e}", file=sys.stderr)

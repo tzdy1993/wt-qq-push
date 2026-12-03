@@ -79,6 +79,10 @@ class QQBot:
         raw = group_openid or os.environ.get("QQ_GROUP_OPENID", "")
         self.group_openids = [g.strip() for g in raw.split(",") if g.strip()]
         self.group_openid = self.group_openids[0] if self.group_openids else ""
+        # 私聊目标（C2C），同样支持多个
+        raw_u = os.environ.get("QQ_C2C_OPENID", "")
+        self.user_openids = [u.strip() for u in raw_u.split(",") if u.strip()]
+        self.user_openid = self.user_openids[0] if self.user_openids else ""
         self.base = API_SANDBOX if sandbox else API_PROD
         self._token = ""
         self._expire_at = 0.0
@@ -127,6 +131,42 @@ class QQBot:
     def send_group_text(self, content: str, group_openid: str | None = None) -> dict:
         return self.send_group(
             {"content": content, "msg_type": 0}, group_openid=group_openid
+        )
+
+    # ---------------- 单聊（C2C）----------------
+    def send_user(self, payload: dict, user_openid: str | None = None) -> dict:
+        """发给单个 QQ 用户（私聊）。接口路径与群聊不同：/v2/users/{openid}/messages"""
+        uid = user_openid or self.user_openid
+        if not uid:
+            raise ValueError("缺少 user_openid")
+        r = requests.post(
+            f"{self.base}/v2/users/{uid}/messages",
+            headers=self._headers(),
+            json=payload,
+            timeout=20,
+        )
+        try:
+            data = r.json()
+        except Exception:  # noqa: BLE001
+            data = {"raw": r.text}
+        if r.status_code != 200 or "id" not in data:
+            raise QQBotError(data.get("code"), data.get("message", r.text[:200]), data)
+        return data
+
+    def send_user_text(self, content: str, user_openid: str | None = None) -> dict:
+        return self.send_user({"content": content, "msg_type": 0}, user_openid)
+
+    def send_user_news(self, markdown_text: str, url: str, label: str = "📖 阅读全文",
+                       user_openid: str | None = None) -> dict:
+        """私聊版图文卡片，结构同群聊。"""
+        return self.send_user(
+            {
+                "msg_type": 2,
+                "content": " ",
+                "markdown": {"content": markdown_text},
+                "keyboard": link_button(label, url),
+            },
+            user_openid,
         )
 
     def send_group_markdown(
