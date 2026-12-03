@@ -1,4 +1,12 @@
-requests>=2.31
-beautifulsoup4>=4.12
-lxml>=5.0
-websocket-client>=1.7   # 仅 get_group_openid.py 需要
+# 版本全部锁定。原因是 2026-11-29 遇到过一次事故：
+#   requirements 写的是 lxml>=5.0，那一刻 pip 拉到刚发布、wheel 尚未同步到
+#   镜像的 lxml 6.2.1，退回源码编译，runner 上没有 libxml2 头文件，安装失败。
+# 锁死版本后 pip 永远拿到确定的那一个，不会因为上游发新版而变化。
+#
+# 另外 workflow 里 pip 加了 --only-binary=:all:，确保只用预编译 wheel，
+# 绝不触发源码编译。
+
+requests==2.34.2
+beautifulsoup4==4.15.0
+lxml==6.2.1
+websocket-client==1.9.2   # 仅 get_group_openid.py 需要
