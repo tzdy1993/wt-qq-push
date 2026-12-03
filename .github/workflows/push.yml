@@ -27,7 +27,9 @@ jobs:
           cache: pip
 
       - name: Install deps
-        run: pip install --only-binary=:all: -r requirements.txt
+        # 只装预编译 wheel，绝不触发源码编译（lxml 曾因源码编译缺头文件失败）
+        run: |
+          pip install --only-binary=:all: -r requirements.txt
 
       - name: Push new news
         env:
