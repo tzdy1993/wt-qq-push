@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 from qqbot import QQBot, QQBotError
@@ -111,13 +112,76 @@ def find_block_word(text: str) -> str | None:
     return None
 
 
+# ---------------- 群推送失败补推 ----------------
+# QQ 平台偶尔会临时关闭「允许主动推送消息」，导致群推送报 40034105，
+# 过一阵又自己恢复。这里把失败的目标记下来，下一轮先补推，避免永久丢失。
+PENDING_MAX_AGE_HOURS = float(os.environ.get("QQ_PENDING_HOURS", "24"))
+PENDING_MAX_RETRY = int(os.environ.get("QQ_PENDING_RETRY", "6"))
+
+
+def load_pending(state: dict) -> list[dict]:
+    """state.pending 结构：[{key, title, url, kind, image, targets:[{kind,id}], retry, at}]"""
+    return state.get("pending") or []
+
+
+def add_pending(state: dict, item: NewsItem, failed: list[tuple[str, str]]) -> None:
+    """记录失败目标。同一 key 已存在就合并目标、累加重试次数。"""
+    pending = state.setdefault("pending", [])
+    now = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    for rec in pending:
+        if rec["key"] == item.key:
+            have = {(t["kind"], t["id"]) for t in rec["targets"]}
+            for kind, tid in failed:
+                if (kind, tid) not in have:
+                    rec["targets"].append({"kind": kind, "id": tid})
+            rec["retry"] = rec.get("retry", 0) + 1
+            rec["at"] = now
+            return
+    pending.append({
+        "key": item.key,
+        "title": item.title,
+        "url": item.url,
+        "kind": item.kind,
+        "image": item.image,
+        "summary": item.summary or "",
+        "targets": [{"kind": k, "id": i} for k, i in failed],
+        "retry": 1,
+        "at": now,
+    })
+
+
+def prune_pending(state: dict) -> int:
+    """丢掉过期或重试太多次的记录，返回丢弃数量。"""
+    pending = state.get("pending") or []
+    keep, drop = [], 0
+    now = datetime.now().astimezone()
+    for rec in pending:
+        try:
+            at = datetime.strptime(rec.get("at", ""), "%Y-%m-%dT%H:%M:%S%z")
+            age_h = (now - at).total_seconds() / 3600
+        except Exception:  # noqa: BLE001
+            age_h = 0
+        if age_h > PENDING_MAX_AGE_HOURS or rec.get("retry", 0) > PENDING_MAX_RETRY:
+            drop += 1
+            print(f"[pending-drop] {rec['key']} 放弃补推"
+                  f"（{age_h:.0f} 小时前，重试 {rec.get('retry', 0)} 次）",
+                  file=sys.stderr)
+        else:
+            keep.append(rec)
+    state["pending"] = keep
+    return drop
+
+
 def load_state() -> dict:
     if STATE_FILE.exists():
         try:
-            return json.loads(STATE_FILE.read_text("utf-8"))
+            data = json.loads(STATE_FILE.read_text("utf-8"))
+            data.setdefault("pushed", [])
+            data.setdefault("pending", [])
+            return data
         except Exception:  # noqa: BLE001
             pass
-    return {"pushed": [], "updated_at": None}
+    return {"pushed": [], "pending": [], "updated_at": None}
 
 
 def save_state(state: dict) -> None:
@@ -200,6 +264,79 @@ def render_digest(items: list[NewsItem]) -> str:
 
 
 # ---------------- 主流程 ----------------
+def retry_pending(state: dict, bot_factory=QQBot) -> int:
+    """补推 state.pending 里记录的失败目标，返回成功补推的条目数。"""
+    pending = state.get("pending") or []
+    if not pending:
+        return 0
+
+    print(f"[pending] 有 {len(pending)} 条待补推")
+    bot = bot_factory()
+    done = 0
+    still: list[dict] = []
+
+    for rec in pending:
+        item = NewsItem(
+            id=rec["key"].split(":")[-1] if ":" in rec["key"] else rec["key"],
+            title=rec["title"],
+            url=rec["url"],
+            image=rec.get("image") or "",
+            summary=rec.get("summary") or "",
+            kind=rec.get("kind", "news"),
+        )
+        if rec["key"].startswith("cl:"):
+            item.kind = "changelog"
+        elif rec["key"].startswith("f:"):
+            item.kind = "forum"
+
+        label = {
+            "changelog": "📖 查看更新日志",
+            "forum": "📖 查看原文",
+        }.get(item.kind, "📖 阅读全文")
+
+        failed_now: list[dict] = []
+        for tgt in rec["targets"]:
+            kind, tid = tgt["kind"], tgt["id"]
+            name = "群" if kind == "group" else "私聊"
+            try:
+                md_img = None
+                if MD_IMAGE and item.image:
+                    try:
+                        md_img = bot.upload_media_image_from_url(item.image)
+                    except Exception:  # noqa: BLE001
+                        md_img = ""
+                payload = render_markdown(item, image_url=md_img)
+                if MODE in ("markdown", "both"):
+                    if kind == "group":
+                        bot.send_group_news(payload, item.url, label=label,
+                                            group_openid=tid)
+                    else:
+                        bot.send_user_news(payload, item.url, label=label,
+                                           user_openid=tid)
+                else:
+                    if kind == "group":
+                        bot.send_group_text(payload, group_openid=tid)
+                    else:
+                        bot.send_user_text(payload, user_openid=tid)
+                print(f"[pending-ok] {rec['key']} -> {name} {tid[:8]}…")
+            except QQBotError as e:
+                print(f"[pending-fail] {rec['key']} -> {name} {tid[:8]}…: {e}",
+                      file=sys.stderr)
+                failed_now.append(tgt)
+        if failed_now:
+            rec["targets"] = failed_now
+            rec["retry"] = rec.get("retry", 0) + 1
+            still.append(rec)
+        else:
+            done += 1
+
+    state["pending"] = still
+    save_state(state)
+    if done:
+        print(f"[pending] 补推成功 {done} 条，剩余 {len(still)} 条")
+    return done
+
+
 def run_once(dry_run: bool = False, init: bool = False, pages: int = 2) -> int:
     state = load_state()
     known = state["pushed"]
@@ -230,6 +367,12 @@ def run_once(dry_run: bool = False, init: bool = False, pages: int = 2) -> int:
     if mirror_keys and not dry_run and not init:
         state["pushed"].extend(mirror_keys)
         save_state(state)
+
+    # 先补推上一轮失败的目标（群被临时关权限之类），补完再处理新内容。
+    if not dry_run and not init:
+        prune_pending(state)
+        if state.get("pending"):
+            retry_pending(state, bot_factory=QQBot)
 
     if not items:
         print("没有新消息")
@@ -379,8 +522,11 @@ def run_once(dry_run: bool = False, init: bool = False, pages: int = 2) -> int:
             print(f"[ok] {item.key} {item.title} -> {len(ok_targets)}/{len(targets)} 个目标"
                   f"（{', '.join(ok_targets)}）")
             if fail_targets:
+                # 记入 pending，下一轮先补推，避免永久丢失
+                add_pending(state, item, fail_targets)
+                save_state(state)
                 print(f"[warn] {item.key} 有 {len(fail_targets)} 个目标失败，"
-                      f"本轮收不到这条（修好后可从 state 删掉 {item.key} 重推）",
+                      f"已记入待补推队列（下一轮自动重试）",
                       file=sys.stderr)
         except QQBotError as e:
             print(f"[fail] {item.id} {item.title} -> {e}", file=sys.stderr)
