@@ -55,12 +55,10 @@ class NewsItem:
 
     @property
     def key(self) -> str:
-        """去重键。三个源各用一套前缀，互不冲突。"""
-        if self.kind == "news":
-            return self.id                 # 2878
+        """去重键。新闻用纯编号，更新日志加 cl: 前缀，互不冲突。"""
         if self.kind == "changelog":
             return f"{CL_PREFIX}{self.id}"  # cl:729
-        return f"f:{self.id}"               # f:363906（论坛）
+        return self.id                      # 2878
 
     def to_dict(self) -> dict:
         return asdict(self)
