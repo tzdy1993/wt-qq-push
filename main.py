@@ -20,6 +20,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from bili_live import BiliLiveError, LiveInfo, fetch_live_info
 from qqbot import QQBot, QQBotError
 from wtnews import (
     NewsItem, find_new, fetch_news_items, fetch_changelog_items,
@@ -30,6 +31,22 @@ STATE_FILE = ROOT / "state.json"
 SEND_GAP = 5.0        # 两条消息之间的间隔，别把群刷了
 SUMMARY_LIMIT = 150   # 摘要截断长度
 IMG_GAP = 1.0         # 图片和紧跟的文字之间
+
+
+def _load_env(path: Path = ROOT / ".env") -> None:
+    """极简 .env 加载，省一个 python-dotenv 依赖。已存在的环境变量优先。"""
+    if not path.exists():
+        return
+    for line in path.read_text("utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip())
+
+
+_load_env()
+
 SEND_IMAGE = os.environ.get("QQ_SEND_IMAGE", "1").lower() not in ("0", "false", "no")
 
 # push 形态：
@@ -64,20 +81,12 @@ MAX_PUSH_PER_RUN = int(os.environ.get("QQ_MAX_PUSH_PER_RUN", "5"))
 # 真要按时间粗筛，设成 168（一周）这种量级才有意义。
 MAX_AGE_HOURS = float(os.environ.get("QQ_MAX_AGE_HOURS", "0"))
 
-
-def _load_env(path: Path = ROOT / ".env") -> None:
-    """极简 .env 加载，省一个 python-dotenv 依赖。已存在的环境变量优先。"""
-    if not path.exists():
-        return
-    for line in path.read_text("utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        os.environ.setdefault(k.strip(), v.strip())
-
-
-_load_env()
+# B 站开播通知：只发群，不发私聊。
+BILI_ROOM_ID = os.environ.get("BILI_ROOM_ID", "915132").strip()
+BILI_LIVE_ENABLED = os.environ.get("BILI_LIVE_ENABLED", "1").lower() not in (
+    "0", "false", "no"
+)
+LIVE_URL = f"https://live.bilibili.com/{BILI_ROOM_ID}"
 
 
 # ---------------- state ----------------
@@ -169,10 +178,11 @@ def load_state() -> dict:
             data = json.loads(STATE_FILE.read_text("utf-8"))
             data.setdefault("pushed", [])
             data.setdefault("pending", [])
+            data.setdefault("live", {})
             return data
         except Exception:  # noqa: BLE001
             pass
-    return {"pushed": [], "pending": [], "updated_at": None}
+    return {"pushed": [], "pending": [], "live": {}, "updated_at": None}
 
 
 def save_state(state: dict) -> None:
@@ -252,6 +262,100 @@ def render_digest(items: list[NewsItem]) -> str:
     if len(items) > BURST_MAX_ITEMS:
         lines.append(f"…另有 {len(items) - BURST_MAX_ITEMS} 条，请到官网查看")
     return "\n".join(lines).strip()
+
+
+def render_live_markdown(info: LiveInfo, image_url: str | None = None) -> str:
+    """B 站开播通知卡片（markdown + 按钮，复用资讯卡片的样式规则）。"""
+    parts: list[str] = []
+    img = info.cover if image_url is None else image_url
+    if MD_IMAGE and img:
+        parts.append(f"![直播间封面 #{MD_IMG_W}px #{MD_IMG_H}px]({img})")
+    parts.append("## 🔴 开播了！")
+    title = (info.title or "").strip()
+    if title:
+        parts.append(f"**{title}**")
+    parts.append("正在直播，点击下方按钮进入直播间")
+    return "\n\n".join(parts)
+
+
+def check_live(
+    state: dict,
+    dry_run: bool = False,
+    init: bool = False,
+    bot_factory=QQBot,
+    fetch=fetch_live_info,
+) -> bool:
+    """检测 B 站是否开播；开播时只推送到群，不发私聊。
+
+    用每场直播的 live_time 当 session key：同一场不会重复发，
+    下播后重开（live_time 变了）会再通知。失败不记 state，下一轮重试。
+    """
+    if not BILI_LIVE_ENABLED:
+        return False
+
+    info = fetch(BILI_ROOM_ID)
+    key = info.session_key
+    if not key:
+        print(f"[live] 未开播（live_status={info.live_status}）")
+        return False
+
+    prev = (state.get("live") or {}).get("last_live_time")
+    if prev == key:
+        return False
+
+    if dry_run:
+        print(f"[live] 检测到开播（dry-run，不发送）: {info.title} live_time={key}")
+        return False
+    if init:
+        state["live"] = {
+            "room_id": BILI_ROOM_ID,
+            "last_live_time": key,
+            "last_title": info.title,
+        }
+        save_state(state)
+        return False
+
+    bot = bot_factory()
+    groups = GROUP_OPENIDS or bot.group_openids
+    if not groups:
+        print("[live-warn] 没有配置群目标，无法发送开播通知", file=sys.stderr)
+        return False
+
+    md_img: str | None = None
+    if MD_IMAGE and info.cover:
+        try:
+            md_img = bot.upload_media_image_from_url(info.cover)
+        except Exception as e:  # noqa: BLE001
+            print(f"[live-warn] 直播间封面转存失败，本条不带图: {e}", file=sys.stderr)
+            md_img = ""
+
+    payload = render_live_markdown(info, image_url=md_img)
+    ok = 0
+    for gid in groups:
+        try:
+            bot.send_group_news(
+                payload, LIVE_URL, label="📺 进入直播间", group_openid=gid
+            )
+            ok += 1
+            print(f"[live-ok] 开播通知已发群 {gid[:8]}… | {info.title}")
+        except QQBotError as e:
+            print(f"[live-fail] 群 {gid[:8]}…: {e}", file=sys.stderr)
+
+    if ok == len(groups):
+        state["live"] = {
+            "room_id": BILI_ROOM_ID,
+            "last_live_time": key,
+            "last_title": info.title,
+            "notified_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        }
+        save_state(state)
+        return True
+
+    print(
+        f"[live-warn] 开播通知成功 {ok}/{len(groups)} 个群，下一轮重试",
+        file=sys.stderr,
+    )
+    return False
 
 
 # ---------------- 主流程 ----------------
@@ -335,6 +439,13 @@ def run_once(dry_run: bool = False, init: bool = False, pages: int = 2) -> int:
         prune_pending(state)
         if state.get("pending"):
             retry_pending(state, bot_factory=QQBot)
+
+    # 开播通知独立于新闻：没有新闻也要检查；只发群，失败不影响新闻推送。
+    if not init:
+        try:
+            check_live(state, dry_run=dry_run)
+        except Exception as e:  # noqa: BLE001
+            print(f"[live-warn] 开播状态检查失败: {e}", file=sys.stderr)
 
     if not items:
         print("没有新消息")
