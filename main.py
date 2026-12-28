@@ -330,18 +330,6 @@ def check_live(
             md_img = ""
 
     payload = render_live_markdown(info, image_url=md_img)
-    hit = find_block_word(payload)
-    if hit:
-        print(f"[live-block] 直播间标题含屏蔽词「{hit}」，不推送")
-        state["live"] = {
-            "room_id": BILI_ROOM_ID,
-            "last_live_time": key,
-            "last_title": info.title,
-            "blocked_word": hit,
-        }
-        save_state(state)
-        return False
-
     ok = 0
     for gid in groups:
         try:
