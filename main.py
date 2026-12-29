@@ -270,7 +270,7 @@ def render_live_markdown(info: LiveInfo, image_url: str | None = None) -> str:
     img = info.cover if image_url is None else image_url
     if MD_IMAGE and img:
         parts.append(f"![直播间封面 #{MD_IMG_W}px #{MD_IMG_H}px]({img})")
-    parts.append("## 🔴 开播了！")
+    parts.append("## 🟢 开播了！")
     title = (info.title or "").strip()
     if title:
         parts.append(f"**{title}**")
