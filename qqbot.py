@@ -433,8 +433,29 @@ class QQBot:
         return self.upload_media_image(r.content, f"cover.{ext}", ctype)
 
     def list_media_images(self) -> dict:
-        r = requests.get(f"{self.base}/v2/media-images", headers=self._headers(), timeout=20)
-        return r.json()
+        """列出全部素材（接口每页只返回 20 条，需要按 next_cursor 翻页）。"""
+        images: list[dict] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        total = 0
+        pages = 0
+        while True:
+            params = {"cursor": cursor} if cursor else {}
+            r = requests.get(
+                f"{self.base}/v2/media-images",
+                headers=self._headers(),
+                params=params,
+                timeout=20,
+            )
+            data = r.json()
+            images.extend(data.get("images") or [])
+            total = data.get("total", total)
+            cursor = data.get("next_cursor")
+            pages += 1
+            if not cursor or cursor in seen_cursors or pages >= 50:
+                break
+            seen_cursors.add(cursor)
+        return {"total": total, "images": images, "next_cursor": cursor}
 
     def purge_media_images(self, keep: int = 80) -> int:
         """素材超过上限时删掉最旧的一批，返回删除数量。"""
